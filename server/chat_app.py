@@ -14,6 +14,8 @@ DIMS=['communication','grammar','vocabulary','naturalness']
 WEIGHTS=[.4,.25,.2,.15]
 MODEL='gemini-3.5-flash-lite'
 ORIGIN='https://bthompson91.github.io'
+LUMPIA_ORIGIN='https://lumpialingo.bthompson.au'
+ALLOWED_ORIGINS=frozenset({ORIGIN,LUMPIA_ORIGIN})
 CLIENT='953505436719-p73hfncc6p39481s6jaedj975l2a9rul.apps.googleusercontent.com'
 GOOGLE_TOKEN_URL='https://oauth2.googleapis.com/token'
 DRIVE_SCOPE='https://www.googleapis.com/auth/drive.appdata'
@@ -126,10 +128,10 @@ def introduction_answer(text, goal):
 
 
 def create_app(state_dir=None,key_path=None,token=None,evaluator=None,transcriber=None,daily_limit=30,public_origin=None,google_client_id=None,identity_verifier=None,catalog_loader=None,account_daily_limit=10,shared_minute_limit=5,account_minute_limit=3,google_client_secret_path=None,token_exchanger=None):
-    if token is None and public_origin is None and google_client_id is None:public_origin,google_client_id=ORIGIN,CLIENT
+    if token is None and public_origin is None and google_client_id is None:public_origin,google_client_id=ALLOWED_ORIGINS,CLIENT
     if bool(public_origin)!=bool(google_client_id):raise ValueError('Incomplete public configuration')
     if any(type(v) is not int or v<1 for v in (daily_limit,account_daily_limit,shared_minute_limit,account_minute_limit)):raise ValueError('Invalid quota')
-    public=bool(public_origin);verify=identity_verifier or (google_verifier(google_client_id) if public else None)
+    public=bool(public_origin);allowed_origins=frozenset() if public_origin is None else ({public_origin} if isinstance(public_origin,str) else frozenset(public_origin));verify=identity_verifier or (google_verifier(google_client_id) if public else None)
     state_dir=Path(state_dir or Path.home()/'.local/state/duolibee-chat');state_dir.mkdir(parents=True,exist_ok=True,mode=0o700);state_dir.chmod(0o700)
     db_path=state_dir/'chat.sqlite3';db_path.touch(mode=0o600,exist_ok=True);db_path.chmod(0o600)
     key_path=Path(key_path or Path.home()/'.config/duolibee-chat/gemini.key')
@@ -201,10 +203,10 @@ def create_app(state_dir=None,key_path=None,token=None,evaluator=None,transcribe
         if request.remote_addr not in ('127.0.0.1','::1'):return fail('Proxy access only.',403)
         origin=request.headers.get('Origin')
         if public:
-            if origin and origin!=public_origin:return fail('Origin rejected.',403)
+            if origin and origin not in allowed_origins:return fail('Origin rejected.',403)
             if request.method=='OPTIONS':
                 hs={x.strip().lower() for x in request.headers.get('Access-Control-Request-Headers','').split(',') if x.strip()}
-                if origin!=public_origin or request.headers.get('Access-Control-Request-Method') not in ('GET','POST','DELETE','OPTIONS') or hs-{'authorization','content-type','x-requested-with'}:return fail('Preflight rejected.',403)
+                if origin not in allowed_origins or request.headers.get('Access-Control-Request-Method') not in ('GET','POST','DELETE','OPTIONS') or hs-{'authorization','content-type','x-requested-with'}:return fail('Preflight rejected.',403)
                 return '',204
             if request.path=='/transcribe':return None
             raw=request.headers.get('Authorization','')
@@ -221,8 +223,8 @@ def create_app(state_dir=None,key_path=None,token=None,evaluator=None,transcribe
     @app.after_request
     def headers(response):
         response.headers['Cache-Control']='no-store';response.headers['X-Content-Type-Options']='nosniff'
-        if public and request.headers.get('Origin')==public_origin:
-            response.headers['Access-Control-Allow-Origin']=public_origin;response.headers['Vary']='Origin';response.headers['Access-Control-Allow-Methods']='GET,POST,DELETE,OPTIONS';response.headers['Access-Control-Allow-Headers']='authorization,content-type,x-requested-with'
+        if public and request.headers.get('Origin') in allowed_origins:
+            response.headers['Access-Control-Allow-Origin']=request.headers.get('Origin');response.headers['Vary']='Origin';response.headers['Access-Control-Allow-Methods']='GET,POST,DELETE,OPTIONS';response.headers['Access-Control-Allow-Headers']='authorization,content-type,x-requested-with'
         return response
     @app.errorhandler(413)
     def too_large(_):return fail('Request too large.',413)
@@ -271,7 +273,10 @@ def create_app(state_dir=None,key_path=None,token=None,evaluator=None,transcribe
         if not isinstance(code,str) or not 1<=len(code)<=512:return fail('Invalid authorization code.',400)
         secret=read_client_secret()
         if not secret:return fail('Google Drive backup is not configured on this server.',503)
-        try:result=exchange_tokens({'code':code,'client_id':CLIENT,'client_secret':secret,'redirect_uri':public_origin,'grant_type':'authorization_code'})
+        # The Google code was issued for the origin the app runs from, so the
+        # exchange must send that origin back as redirect_uri, not a fixed one.
+        redirect_origin=request.headers.get('Origin') if request.headers.get('Origin') in allowed_origins else ORIGIN
+        try:result=exchange_tokens({'code':code,'client_id':CLIENT,'client_secret':secret,'redirect_uri':redirect_origin,'grant_type':'authorization_code'})
         except Exception:return fail('Google token exchange failed.',502)
         if not isinstance(result,dict) or 'access_token' not in result:return fail('Google token exchange failed: '+str(result.get('error','unknown') if isinstance(result,dict) else 'unknown'),502)
         scope=str(result.get('scope',''))

@@ -3,6 +3,8 @@ from pathlib import Path
 from chat_app import create_app
 ROOT=Path(__file__).resolve().parents[1]
 ORIGIN='https://bthompson91.github.io'
+LUMPIA='https://lumpialingo.bthompson.au'
+EVIL='https://evil.example'
 SCOPE='openid email https://www.googleapis.com/auth/drive.appdata'
 
 class OAuthRefreshTests(unittest.TestCase):
@@ -24,6 +26,9 @@ class OAuthRefreshTests(unittest.TestCase):
         self.h={'Origin':ORIGIN,'Authorization':'Bearer alice','X-Requested-With':'XmlHttpRequest'}
     def make_client(self,secret_path=None,exchanger=None):
         return create_app(Path(self.tmp.name),public_origin=ORIGIN,google_client_id='test',identity_verifier=lambda raw:{'sub':raw},catalog_loader=lambda:(json.loads((ROOT/'data/lessons.json').read_text()),json.loads((ROOT/'data/chat-missions.json').read_text())),google_client_secret_path=secret_path if secret_path is not None else self.secret_path,token_exchanger=exchanger if exchanger is not None else self.exchanger).test_client()
+    def make_default_client(self):
+        # No public_origin passed: the deployed default allows both origins.
+        return create_app(Path(self.tmp.name),identity_verifier=lambda raw:{'sub':raw},catalog_loader=lambda:(json.loads((ROOT/'data/lessons.json').read_text()),json.loads((ROOT/'data/chat-missions.json').read_text())),google_client_secret_path=self.secret_path,token_exchanger=self.exchanger).test_client()
     def stored_refresh(self,subject='alice'):
         db=sqlite3.connect(Path(self.tmp.name)/'chat.sqlite3');db.row_factory=sqlite3.Row
         row=db.execute('SELECT refresh_token FROM oauth_refresh_tokens WHERE subject=?',(subject,)).fetchone();db.close()
@@ -108,6 +113,31 @@ class OAuthRefreshTests(unittest.TestCase):
         h={'Origin':ORIGIN,'X-Requested-With':'XmlHttpRequest'}
         self.assertEqual(self.client.post('/auth/exchange',json={'code':'x'},headers=h).status_code,401)
         self.assertEqual(self.client.post('/auth/refresh',headers=h).status_code,401)
+    def test_lumpialingo_origin_allowed_by_default(self):
+        c=self.make_default_client()
+        h={'Origin':LUMPIA,'Access-Control-Request-Method':'POST','Access-Control-Request-Headers':'authorization,content-type,x-requested-with'}
+        r=c.options('/auth/exchange',headers=h)
+        self.assertEqual(r.status_code,204)
+        self.assertEqual(r.headers.get('Access-Control-Allow-Origin'),LUMPIA)
+        h={'Origin':LUMPIA,'Authorization':'Bearer alice','X-Requested-With':'XmlHttpRequest'}
+        r=c.post('/auth/exchange',json={'code':'auth-code-123'},headers=h)
+        self.assertEqual(r.status_code,200)
+        self.assertEqual(self.calls[0]['redirect_uri'],LUMPIA)
+        self.assertEqual(self.stored_refresh('alice'),'rt-1')
+        r=c.post('/auth/refresh',headers=h)
+        self.assertEqual(r.status_code,200)
+    def test_github_origin_still_allowed_by_default(self):
+        c=self.make_default_client()
+        r=c.post('/auth/exchange',json={'code':'auth-code-123'},headers=self.h)
+        self.assertEqual(r.status_code,200)
+        self.assertEqual(self.calls[0]['redirect_uri'],ORIGIN)
+    def test_unrelated_origin_still_rejected(self):
+        c=self.make_default_client()
+        h={'Origin':EVIL,'Access-Control-Request-Method':'POST','Access-Control-Request-Headers':'authorization,content-type,x-requested-with'}
+        self.assertEqual(c.options('/auth/exchange',headers=h).status_code,403)
+        h={'Origin':EVIL,'Authorization':'Bearer alice','X-Requested-With':'XmlHttpRequest'}
+        self.assertEqual(c.post('/auth/refresh',headers=h).status_code,403)
+        self.assertEqual(c.post('/auth/exchange',json={'code':'auth-code-123'},headers=h).status_code,403)
     def test_preflight_allows_x_requested_with(self):
         h={'Origin':ORIGIN,'Access-Control-Request-Method':'POST','Access-Control-Request-Headers':'authorization,content-type,x-requested-with'}
         r=self.client.options('/auth/exchange',headers=h)
